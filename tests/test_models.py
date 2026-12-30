@@ -164,8 +164,4 @@ def test_exception_hierarchy() -> None:
 
 def test_scan_interrupted_holds_report() -> None:
     report = _report(interrupted=True)
-    interrupted = ScanInterrupted(report)
-    assert interrupted.report is report
-    with pytest.raises(ScanInterrupted) as caught:
-        raise interrupted
-    assert caught.value.report is report
+    assert ScanInterrupted(report).report is report
