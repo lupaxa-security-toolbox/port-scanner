@@ -161,18 +161,15 @@ def _run_scan_in_thread(factory: _CoroFactory) -> None:
             done.set()
 
     thread = threading.Thread(target=runner, name="port-scanner-loop", daemon=True)
-    thread.start()
-    previous_handler: Any = None
-    installed = False
-    if threading.current_thread() is threading.main_thread():
-        try:
-            previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
-            installed = True
-        except ValueError:
-            installed = False
+    # asyncio.run turns SIGINT into a cancellation that cannot arrive while this thread blocks.
+    previous_handler = signal.getsignal(signal.SIGINT)
+    take_over = threading.current_thread() is threading.main_thread() and previous_handler is not None
+    if take_over:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
+        thread.start()
         try:
-            done.wait()
+            _wait_for(done)
         except KeyboardInterrupt:
             with lock:
                 state["cancel"] = True
@@ -187,8 +184,12 @@ def _run_scan_in_thread(factory: _CoroFactory) -> None:
         if isinstance(error, (*_THREAD_STOP, asyncio.CancelledError)):
             raise error
     finally:
-        if installed:
+        if take_over:
             signal.signal(signal.SIGINT, previous_handler)
+
+
+def _wait_for(done: threading.Event) -> None:
+    done.wait()
 
 
 def _shutdown_loop(loop: asyncio.AbstractEventLoop) -> None:

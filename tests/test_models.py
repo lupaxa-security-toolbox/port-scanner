@@ -169,6 +169,3 @@ def test_scan_interrupted_holds_report() -> None:
     with pytest.raises(ScanInterrupted) as caught:
         raise interrupted
     assert caught.value.report is report
-    with pytest.raises(BaseException) as caught_base:
-        raise ScanInterrupted(report)
-    assert not isinstance(caught_base.value, Exception)

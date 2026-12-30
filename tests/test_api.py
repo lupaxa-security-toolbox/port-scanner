@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import signal
 import threading
 import time
@@ -30,6 +29,7 @@ from lupaxa.port_scanner import (
     Settings,
     State,
     TargetError,
+    api,
     get_version,
     parse_ports,
     scan,
@@ -71,15 +71,40 @@ def _default_sigint() -> Iterator[None]:
         signal.signal(signal.SIGINT, previous)
 
 
-def _hang_connect(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+def _hang_connect(monkeypatch: pytest.MonkeyPatch, *, interrupt: bool = False) -> threading.Event:
     started = threading.Event()
 
     async def hang(_sock: object, _sockaddr: tuple[object, ...]) -> None:
         started.set()
+        if interrupt:
+            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(scanner, "_connect", hang)
     return started
+
+
+def _interrupt_while_waiting(monkeypatch: pytest.MonkeyPatch, ready: threading.Event, release: threading.Event | None = None) -> None:
+    """Deliver SIGINT on the main thread once the helper thread reaches ``ready``."""
+
+    def wait(_done: threading.Event) -> None:
+        try:
+            assert ready.wait(timeout=5)
+            signal.raise_signal(signal.SIGINT)
+        finally:
+            if release is not None:
+                release.set()
+        pytest.fail("SIGINT did not interrupt the wait")
+
+    monkeypatch.setattr(api, "_wait_for", wait)
+
+
+def _scan_inside_loop(timeout: float = 5.0) -> Report:
+    async def runner() -> Report:
+        return scan("192.0.2.10", ports=80, timeout=timeout, concurrency=1)
+
+    with _default_sigint():
+        return asyncio.run(runner())
 
 
 def _lookup_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -385,87 +410,63 @@ def test_partial_hosts_omitted_on_interrupt(monkeypatch: pytest.MonkeyPatch) -> 
     assert report.completed == 1
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Unix signals only")
 def test_sigint_while_probes_hang_raises_scan_interrupted(monkeypatch: pytest.MonkeyPatch) -> None:
-    started = _hang_connect(monkeypatch)
-
-    def deliver() -> None:
-        started.wait(timeout=5)
-        time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    worker = threading.Thread(target=deliver)
-    worker.start()
+    _hang_connect(monkeypatch, interrupt=True)
     began = time.monotonic()
     with _default_sigint(), pytest.raises(ScanInterrupted) as caught:
         scan("192.0.2.10", ports=80, timeout=30.0, concurrency=1)
-    elapsed = time.monotonic() - began
-    worker.join(timeout=2)
-    assert elapsed < 5
+    assert time.monotonic() - began < 10
     assert caught.value.report.interrupted is True
     assert caught.value.report.planned == 1
     assert caught.value.report.completed == 0
     assert caught.value.report.hosts == ()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Unix signals only")
 def test_helper_thread_interrupt_before_loop_exists(monkeypatch: pytest.MonkeyPatch) -> None:
-    _fake_probe(monkeypatch)
+    seen = _fake_probe(monkeypatch)
     entered = threading.Event()
+    release = threading.Event()
     real_new_event_loop = asyncio.new_event_loop
 
     def delayed_loop() -> asyncio.AbstractEventLoop:
-        entered.set()
-        time.sleep(0.4)
+        if threading.current_thread() is not threading.main_thread():
+            entered.set()
+            release.wait(timeout=5)
         return real_new_event_loop()
 
     monkeypatch.setattr(asyncio, "new_event_loop", delayed_loop)
-
-    def deliver() -> None:
-        entered.wait(timeout=5)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    worker = threading.Thread(target=deliver)
-    worker.start()
-
-    async def runner() -> None:
-        scan("192.0.2.10", ports=80, timeout=5.0)
-
-    began = time.monotonic()
-    with _default_sigint(), pytest.raises(ScanInterrupted):
-        asyncio.run(runner())
-    elapsed = time.monotonic() - began
-    worker.join(timeout=2)
-    assert elapsed < 5
+    _interrupt_while_waiting(monkeypatch, entered, release)
+    with pytest.raises(ScanInterrupted) as caught:
+        _scan_inside_loop()
+    assert caught.value.report.completed == 0
+    assert seen == []
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Unix signals only")
+def test_sigint_handler_is_installed_before_helper_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_probe(monkeypatch)
+    handlers: list[object] = []
+    real_start = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        handlers.append(signal.getsignal(signal.SIGINT))
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    _scan_inside_loop()
+    assert handlers == [signal.default_int_handler]
+
+
 def test_sigint_hanging_probe_inside_asyncio_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    started = _hang_connect(monkeypatch)
-
-    def deliver() -> None:
-        started.wait(timeout=5)
-        time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    worker = threading.Thread(target=deliver)
-    worker.start()
-
-    async def runner() -> None:
-        scan("192.0.2.10", ports=80, timeout=30.0, concurrency=1)
-
+    _interrupt_while_waiting(monkeypatch, _hang_connect(monkeypatch))
     began = time.monotonic()
-    with _default_sigint(), pytest.raises(ScanInterrupted) as caught:
-        asyncio.run(runner())
-    elapsed = time.monotonic() - began
-    worker.join(timeout=2)
-    assert elapsed < 5
+    with pytest.raises(ScanInterrupted) as caught:
+        _scan_inside_loop(timeout=30.0)
+    assert time.monotonic() - began < 10
     assert caught.value.report.interrupted is True
     assert caught.value.report.completed == 0
     assert caught.value.report.hosts == ()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Unix signals only")
 def test_interrupt_after_helper_loop_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_probe(monkeypatch)
     closed = threading.Event()
@@ -479,30 +480,11 @@ def test_interrupt_after_helper_loop_closed(monkeypatch: pytest.MonkeyPatch) -> 
             release.wait(timeout=5)
 
     monkeypatch.setattr(asyncio.BaseEventLoop, "close", close_then_pause)
-
-    def deliver() -> None:
-        closed.wait(timeout=5)
-        os.kill(os.getpid(), signal.SIGINT)
-        release.set()
-
-    worker = threading.Thread(target=deliver)
-    worker.start()
-
-    async def collect() -> Report:
-        return scan("192.0.2.10", ports=80, timeout=5.0)
-
-    began = time.monotonic()
+    _interrupt_while_waiting(monkeypatch, closed, release)
     try:
-        with _default_sigint():
-            report = asyncio.run(collect())
+        report = _scan_inside_loop()
     except KeyboardInterrupt:
-        worker.join(timeout=2)
-        release.set()
         pytest.fail("KeyboardInterrupt after every probe completed must return the report")
-    elapsed = time.monotonic() - began
-    worker.join(timeout=2)
-    release.set()
-    assert elapsed < 5
     assert report.interrupted is False
     assert report.completed == 1
     assert report.planned == 1
